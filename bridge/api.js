@@ -9,6 +9,7 @@
 const crypto = require('crypto')
 const { Conflict, NotFound, Invalid, norm, domainOf } = require('./store')
 const { verifyPassword, hashPassword } = require('./passwords')
+const { classify, CLASSES } = require('./dmarc')
 
 class Forbidden extends Error {}
 class Unauthorized extends Error {}
@@ -35,7 +36,7 @@ function getCookieValue(req, name) {
   return match ? match[1] : null
 }
 
-function createApi(store) {
+function createApi(store, { dmarc = null } = {}) {
   const sessionKey = Buffer.from(store.meta('session_key'), 'hex')
 
   // ── Sessions ───────────────────────────────────────────────
@@ -302,6 +303,76 @@ function createApi(store) {
     requireDomain(user, invite.domain)
     store.deleteInvite(params.token)
     return { ok: true }
+  })
+
+  // ── Admin: DMARC reports ───────────────────────────────────
+  // Classification happens here rather than at ingest, so changing the
+  // authorized sources reclassifies past reports too.
+  function requireDmarc(user) {
+    requireDomainAdmin(user)
+    if (!dmarc) throw new NotFound('DMARC reporting is not enabled')
+  }
+
+  route('GET', '/admin/dmarc', ({ user, url }) => {
+    requireDmarc(user)
+    const days = Math.min(Math.max(parseInt(url.searchParams.get('days') || '30', 10) || 30, 1), 3650)
+    const since = Math.floor(Date.now() / 1000) - days * 86400
+    const policies = store.dmarcPolicies(scope(user))
+    const byDomain = new Map()
+    const domain = name => {
+      if (!byDomain.has(name)) {
+        byDomain.set(name, {
+          domain: name, policy: policies[name] || null, messages: 0,
+          totals: Object.fromEntries(CLASSES.map(c => [c, 0])), sources: new Map(),
+        })
+      }
+      return byDomain.get(name)
+    }
+    for (const row of store.dmarcSources(scope(user), since)) {
+      const d = domain(row.domain)
+      const cls = classify({ sourceIp: row.source_ip, dkim: row.dkim, spf: row.spf }, dmarc.isAuthorized)
+      d.messages += row.messages
+      d.totals[cls] += row.messages
+      const key = `${row.source_ip} ${cls}`
+      const src = d.sources.get(key) || {
+        ip: row.source_ip, ptr: row.ptr, class: cls, authorized: dmarc.isAuthorized(row.source_ip),
+        messages: 0, dkimPass: 0, spfPass: 0, dispositions: {}, reporters: 0,
+      }
+      src.messages += row.messages
+      if (row.dkim === 'pass') src.dkimPass += row.messages
+      if (row.spf === 'pass') src.spfPass += row.messages
+      const disp = row.disposition || 'none'
+      src.dispositions[disp] = (src.dispositions[disp] || 0) + row.messages
+      src.reporters = Math.max(src.reporters, row.reporters)
+      d.sources.set(key, src)
+    }
+    const domains = [...byDomain.values()].map(d => {
+      const own = d.totals.ok + d.totals['dkim-broken'] + d.totals.failing
+      return {
+        ...d,
+        // Share of mail from authorized hosts that passed DMARC with DKIM
+        readiness: own ? d.totals.ok / own : null,
+        sources: [...d.sources.values()].sort((a, b) => b.messages - a.messages),
+      }
+    })
+    return { days, authorizedSources: dmarc.authorizedSources, domains }
+  })
+
+  route('GET', '/admin/dmarc/reports', ({ user, url }) => {
+    requireDmarc(user)
+    const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') || '100', 10) || 100, 1), 1000)
+    return { reports: store.listDmarcReports(scope(user), limit) }
+  })
+
+  route('GET', '/admin/dmarc/reports/:id', ({ user, params }) => {
+    requireDmarc(user)
+    const report = /^\d+$/.test(params.id) ? store.getDmarcReport(Number(params.id)) : null
+    if (!report) throw new NotFound('No such report')
+    requireDomain(user, report.domain)
+    for (const rec of report.records) {
+      rec.class = classify({ sourceIp: rec.source_ip, dkim: rec.dkim, spf: rec.spf }, dmarc.isAuthorized)
+    }
+    return { report }
   })
 
   // ── Dispatch ───────────────────────────────────────────────

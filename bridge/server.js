@@ -5,11 +5,16 @@ const net = require('net'),
       carrier = require('carrier'),
       store = require('./store'),
       { createApi, checkCredentials } = require('./api'),
-      { importFromCouch, couchFromEnv } = require('./import-couch')
+      { importFromCouch, couchFromEnv } = require('./import-couch'),
+      dmarc = require('./dmarc')
 
 const dbPath = process.env.DB_PATH || '/var/lib/couchmail/couchmail.db'
 const db = store.open(dbPath)
 console.log(`Store: opened ${dbPath}`)
+
+// DMARC report addresses are delivered to the bridge itself over LMTP
+const dmarcConfig = dmarc.configFromEnv(process.env)
+const isDmarcAddress = address => dmarcConfig.addresses.includes(address)
 
 // This function returns a generalized handler for a postfix request (domain, alias, or mailbox)
 let clientId = 0
@@ -72,11 +77,12 @@ const domainHandler = () =>
 
 // Postfix handler specialized for finding mailboxes
 const mailboxHandler = () =>
-  postfixHandler('mailbox', username => db.hasUser(username) ? username : '')
+  postfixHandler('mailbox', username => db.hasUser(username) || isDmarcAddress(username) ? username : '')
 
-// Postfix handler specialized for finding aliases
+// Postfix handler specialized for finding aliases. A DMARC report address
+// maps to itself, which keeps a catch-all alias from rewriting it.
 const aliasHandler = () =>
-  postfixHandler('alias', alias => db.aliasTarget(alias) || '')
+  postfixHandler('alias', alias => isDmarcAddress(alias) ? alias : db.aliasTarget(alias) || '')
 
 // Looks up a user's sieve script for dovecot. `kind` is "name" (returns a
 // data ID for the named script) or "data" (returns the script for an ID).
@@ -334,10 +340,18 @@ async function main() {
     }
   }
 
-  listen(http.createServer(createApi(db)), ports.api, 'HTTP')
+  const ingester = dmarcConfig.enabled ? dmarc.createIngester(db, dmarcConfig) : null
+  listen(http.createServer(createApi(db, { dmarc: ingester })), ports.api, 'HTTP')
   listen(net.createServer(domainHandler()), ports.domain, 'postfix domain')
   listen(net.createServer(mailboxHandler()), ports.mailbox, 'postfix mailbox')
   listen(net.createServer(aliasHandler()), ports.alias, 'postfix alias')
+
+  if (ingester) {
+    listen(net.createServer(dmarc.lmtpHandler({
+      accepts: isDmarcAddress,
+      deliver: raw => ingester.ingest(raw),
+    })), dmarcConfig.port, 'DMARC LMTP')
+  }
 
   if (oauthClientSecret) {
     listen(oauthServer, oauthPort, 'OAuth2')

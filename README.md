@@ -71,6 +71,7 @@ Svelte SPA at `/_couchmail/`. Pages:
 | `#/admin/domains` | Domain admin | Domains; global admins add/remove them and assign domain admins |
 | `#/admin/aliases` | Domain admin | CRUD email aliases |
 | `#/admin/invites` | Domain admin | Generate invite links, track usage |
+| `#/admin/dmarc` | Domain admin | DMARC aggregate reports: who sends as your domains, and whether your own mail passes |
 
 ## NixOS module
 
@@ -140,6 +141,40 @@ This imports into memory and prints the warnings and the result; `--into trial.d
 
 On its first start with an empty database the bridge copies the `mail` database into SQLite in one transaction, logs `Import: imported ...` (and a warning for anything odd), and only then starts listening. CouchDB is only read. Once the import has run, turn the option off and switch again: CouchDB stops, and its data stays where it was as a fallback. Plaintext `password` fields the old UI stored are not imported; an account that had only a plaintext password gets it as a bcrypt hash.
 
+## DMARC reports
+
+With `services.couchmail.dmarc.enable`, postfix delivers the report address
+(`dmarc@<domain>` by default) to the bridge over loopback LMTP instead of to
+a mailbox. The bridge unpacks each report (gzip, zip or plain XML), keeps it
+if it's about one of couchmail's domains, and drops anything else without
+bouncing it. Point each domain's DMARC record at it:
+
+```
+_dmarc.example.com  TXT  "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com"
+```
+
+```nix
+services.couchmail.dmarc = {
+  enable = true;
+  # The hosts that send your mail
+  authorizedSources = [ "192.0.2.10" "2001:db8::25" ];
+  alertAddress = "postmaster@example.com";
+};
+```
+
+Each reported source is classed against `authorizedSources`: your own mail
+passing DKIM (*ok*), failing DKIM but saved by SPF (*dkim-broken*), or
+failing DMARC (*failing*); and other hosts' mail failing DMARC (*spoofed*)
+or passing it (*other-pass*: forwarded mail that kept its DKIM signature, or
+a sender you forgot to list). A report with *dkim-broken* or *failing*
+sources logs `DMARC: ALERT` and, with `alertAddress`, mails it. Classes are
+computed when you look, so changing `authorizedSources` reclassifies old
+reports.
+
+Reports already sitting in a mailbox can be loaded with
+`couchmail-ctl import-dmarc <maildir or files>` (or `-` for stdin); it sends
+no alerts.
+
 ## File structure
 
 ```
@@ -150,6 +185,8 @@ bridge/
   passwords.js       Dovecot password schemes, bcrypt hashing
   import-couch.js    One-time import from CouchDB
   ctl.js             couchmail-ctl admin CLI
+  dmarc.js           DMARC reports: LMTP listener, parsing, classification, alerts
+  dmarc.test.js      Unit tests (node --test; flake check `unit`)
   package.json
 
 ui/
@@ -161,7 +198,7 @@ ui/
 
 nix/
   module.nix         NixOS module
-  test.nix           VM test (import, dovecot, postfix, API permissions)
+  test.nix           VM test (import, dovecot, postfix, API permissions, DMARC)
   bridge.nix         Bridge package (buildNpmPackage)
   ui.nix             UI package (Vite build)
 ```

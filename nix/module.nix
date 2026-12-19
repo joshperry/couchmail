@@ -105,6 +105,55 @@ in
       };
     };
 
+    dmarc = {
+      enable = lib.mkEnableOption ''
+        DMARC aggregate report handling: postfix delivers the report
+        addresses to the bridge over loopback LMTP, which stores the reports
+        and shows them on the web UI's DMARC page. Point your domains'
+        `rua=mailto:` at one of the addresses'';
+      addresses = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ "dmarc@${cfg.domain}" ];
+        defaultText = lib.literalExpression ''[ "dmarc@''${config.services.couchmail.domain}" ]'';
+        description = ''
+          Addresses that receive reports. They need no mailbox; their domain
+          must be a couchmail domain. Reports are kept for every couchmail
+          domain, whichever address they arrive at (a domain other than the
+          address's needs a `<domain>._report._dmarc.<address domain>` TXT
+          record of `v=DMARC1` before reporters will send there).
+        '';
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 40577;
+        description = "Loopback-only LMTP port postfix delivers reports to.";
+      };
+      authorizedSources = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "192.0.2.10" "2001:db8::/64" ];
+        description = ''
+          Addresses or CIDR ranges of the hosts that send mail for your
+          domains. Reported mail from them that fails DKIM raises an alert;
+          mail from anywhere else that fails DMARC is counted as spoofed.
+        '';
+      };
+      alertAddress = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "postmaster@example.com";
+        description = ''
+          Where to mail alerts (sent through the local postfix on port 25).
+          Alerts are always written to the journal as "DMARC: ALERT".
+        '';
+      };
+      retentionDays = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 400;
+        description = "Days to keep reports, counted from the end of their reporting period.";
+      };
+    };
+
     nginx = {
       enable = lib.mkEnableOption "nginx locations for the couchmail web UI and API";
       virtualHost = lib.mkOption {
@@ -121,6 +170,10 @@ in
       {
         assertion = !imp.enable || (imp.credentialsFile != null && imp.bridgePasswordFile != null);
         message = "services.couchmail.importFromCouchdb needs credentialsFile and bridgePasswordFile.";
+      }
+      {
+        assertion = !cfg.dmarc.enable || cfg.dmarc.addresses != [ ];
+        message = "services.couchmail.dmarc.addresses must name at least one address.";
       }
       {
         assertion = !config.services.dovecot2.enable
@@ -156,6 +209,13 @@ in
         PASSWORD_PORT = toString cfg.bridgePorts.password;
         OAUTH2_PORT = toString cfg.bridgePorts.oauth2;
         SIEVE_PORT = toString cfg.bridgePorts.sieve;
+      } // lib.optionalAttrs cfg.dmarc.enable {
+        DMARC_ADDRESSES = lib.concatStringsSep "," cfg.dmarc.addresses;
+        DMARC_PORT = toString cfg.dmarc.port;
+        DMARC_AUTHORIZED_SOURCES = lib.concatStringsSep "," cfg.dmarc.authorizedSources;
+        DMARC_RETENTION_DAYS = toString cfg.dmarc.retentionDays;
+      } // lib.optionalAttrs (cfg.dmarc.enable && cfg.dmarc.alertAddress != null) {
+        DMARC_ALERT_TO = cfg.dmarc.alertAddress;
       } // lib.optionalAttrs imp.enable {
         COUCH_IMPORT = "1";
         COUCH_HOST = "127.0.0.1";
@@ -184,11 +244,17 @@ in
     };
 
     # ── Postfix virtual map integration ─────────────────────────
-    services.postfix.settings.main = lib.mkIf config.services.postfix.enable {
+    services.postfix.settings.main = lib.mkIf config.services.postfix.enable ({
       virtual_mailbox_domains = "tcp:127.0.0.1:${toString cfg.bridgePorts.domain}";
       virtual_mailbox_maps = "tcp:127.0.0.1:${toString cfg.bridgePorts.mailbox}";
       virtual_alias_maps = "tcp:127.0.0.1:${toString cfg.bridgePorts.alias}";
-    };
+    } // lib.optionalAttrs cfg.dmarc.enable {
+      # Report addresses go to the bridge instead of dovecot
+      transport_maps = "inline:{ "
+        + lib.concatMapStringsSep ", "
+            (a: "${lib.toLower a}=lmtp:inet:127.0.0.1:${toString cfg.dmarc.port}") cfg.dmarc.addresses
+        + " }";
+    });
 
     # ── Dovecot integration (2.4) ───────────────────────────────
     services.dovecot2.settings = lib.mkIf config.services.dovecot2.enable {

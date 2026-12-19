@@ -9,6 +9,7 @@
   import Domains from './routes/admin/Domains.svelte';
   import Aliases from './routes/admin/Aliases.svelte';
   import Invites from './routes/admin/Invites.svelte';
+  import Dmarc from './routes/admin/Dmarc.svelte';
   import Register from './routes/Register.svelte';
 
   let route = '';
@@ -28,6 +29,7 @@
     'admin/domains': Domains,
     'admin/aliases': Aliases,
     'admin/invites': Invites,
+    'admin/dmarc': Dmarc,
   };
 
   function getRoute() {
@@ -102,6 +104,7 @@
         <a href="#/admin/domains">Domains</a>
         <a href="#/admin/aliases">Aliases</a>
         <a href="#/admin/invites">Invites</a>
+        <a href="#/admin/dmarc">DMARC</a>
       {/if}
       <button on:click={handleLogout}>Logout</button>
     </nav>

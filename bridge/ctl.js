@@ -6,6 +6,8 @@ const fs = require('fs')
 const store = require('./store')
 const { hashPassword } = require('./passwords')
 const { importFromCouch, couchFromEnv } = require('./import-couch')
+const path = require('path')
+const dmarc = require('./dmarc')
 
 const usage = `usage: couchmail-ctl <command> [args]
 
@@ -15,6 +17,11 @@ const usage = `usage: couchmail-ctl <command> [args]
   set-admin <address> <true|false>
   add-domain-admin <domain> <address>
   list                               domains, users and aliases
+  import-dmarc <path|->...           store DMARC aggregate reports from messages
+                                     (.eml, maildir files) or report files
+                                     (.xml, .xml.gz, .zip); directories are
+                                     read recursively, - reads one from stdin.
+                                     Sends no alerts.
   dump                               everything as JSON (includes password hashes)
   import-couchdb [--couch-env FILE] [--into PATH]
                                      import from CouchDB without the bridge: into
@@ -87,7 +94,34 @@ async function importCouchdb(args) {
   if (!into) console.log('\nDry run: nothing was written')
 }
 
-const DB_COMMANDS = new Set(['add-domain', 'add-user', 'set-password', 'set-admin', 'add-domain-admin', 'list', 'dump'])
+const DB_COMMANDS = new Set(['add-domain', 'add-user', 'set-password', 'set-admin', 'add-domain-admin', 'list', 'dump',
+                             'import-dmarc'])
+
+function* walk(p) {
+  if (fs.statSync(p).isDirectory()) {
+    for (const name of fs.readdirSync(p).sort()) yield* walk(path.join(p, name))
+  } else {
+    yield p
+  }
+}
+
+async function importDmarc(db, args) {
+  const ingester = dmarc.createIngester(db, { alertTo: null })
+  let added = 0, read = 0
+  for (const arg of args) {
+    const files = arg === '-' ? ['-'] : walk(arg)
+    for (const file of files) {
+      const raw = file === '-' ? fs.readFileSync(0) : fs.readFileSync(file)
+      read++
+      if (raw.length > dmarc.MAX_MESSAGE) {
+        console.log(`DMARC: ignored ${file}: larger than ${dmarc.MAX_MESSAGE} bytes`)
+        continue
+      }
+      added += (await ingester.ingest(raw, file === '-' ? 'stdin' : file)).length
+    }
+  }
+  console.log(`Read ${read} file(s), stored ${added} new report(s)`)
+}
 
 async function main(argv) {
   const [cmd, ...args] = argv
@@ -132,6 +166,10 @@ async function main(argv) {
       break
     case 'dump':
       console.log(JSON.stringify(db.dump(), null, 2))
+      break
+    case 'import-dmarc':
+      need(1)
+      await importDmarc(db, args)
       break
   }
 }

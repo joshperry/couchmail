@@ -17,6 +17,11 @@
           default = self.packages.${system}.couchmail;
         };
         checks.vm = import ./nix/test.nix self { inherit pkgs; };
+        checks.unit = pkgs.runCommand "couchmail-unit-tests" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+          cd ${self.packages.${system}.couchmail}/lib/couchmail
+          node --test *.test.js
+          touch $out
+        '';
       };
 
       flake = {

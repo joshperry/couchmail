@@ -17,6 +17,44 @@ let
     printf 'COUCH_PASSWORD=bridgepass\n' > $out/bridge.env
     printf 'test-client-secret\n' > $out/oauth2-secret
   '';
+
+  # Mails a gzipped DMARC aggregate report over SMTP, the way a reporter
+  # would: send-dmarc REPORT_ID SOURCE_IP DKIM SPF [DOMAIN], or --junk
+  sendDmarc = pkgs.writeText "send-dmarc.py" ''
+    import gzip, smtplib, sys
+    from email.message import EmailMessage
+
+    msg = EmailMessage()
+    msg["From"] = "noreply-dmarc-support@google.com"
+    msg["To"] = "dmarc@${domain}"
+    if sys.argv[1] == "--junk":
+        msg["Subject"] = "cheap watches"
+        msg.set_content("not a report")
+    else:
+        rid, ip, dkim, spf = sys.argv[1:5]
+        dom = sys.argv[5] if len(sys.argv) > 5 else "${domain}"
+        xml = f"""<?xml version="1.0" encoding="UTF-8" ?>
+    <feedback>
+      <report_metadata><org_name>google.com</org_name><email>noreply-dmarc-support@google.com</email>
+        <report_id>{rid}</report_id><date_range><begin>1797638400</begin><end>1797724799</end></date_range>
+      </report_metadata>
+      <policy_published><domain>{dom}</domain><adkim>r</adkim><aspf>r</aspf><p>quarantine</p><sp>reject</sp><pct>100</pct></policy_published>
+      <record>
+        <row><source_ip>{ip}</source_ip><count>4</count>
+          <policy_evaluated><disposition>none</disposition><dkim>{dkim}</dkim><spf>{spf}</spf></policy_evaluated></row>
+        <identifiers><header_from>{dom}</header_from></identifiers>
+        <auth_results><dkim><domain>{dom}</domain><selector>s1</selector><result>{dkim}</result></dkim>
+          <spf><domain>{dom}</domain><result>{spf}</result></spf></auth_results>
+      </record>
+    </feedback>
+    """
+        msg["Subject"] = f"Report domain: {dom} Submitter: google.com Report-ID: {rid}"
+        msg.set_content("This is an aggregate report from google.com.")
+        msg.add_attachment(gzip.compress(xml.encode()), maintype="application", subtype="gzip",
+                           filename=f"google.com!{dom}!1797638400!1797724799.xml.gz")
+    with smtplib.SMTP("127.0.0.1", 25) as s:
+        s.send_message(msg)
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "couchmail";
@@ -30,6 +68,11 @@ pkgs.testers.runNixOSTest {
       enable = true;
       inherit domain;
       oauth2ClientSecretFile = "${secrets}/oauth2-secret";
+      dmarc = {
+        enable = true;
+        authorizedSources = [ "192.0.2.10" "2001:db8::/64" ];
+        alertAddress = "alice@${domain}";
+      };
       importFromCouchdb = {
         enable = true;
         credentialsFile = "${secrets}/couchdb.env";
@@ -82,6 +125,16 @@ pkgs.testers.runNixOSTest {
           listen = "127.0.0.1";
           port = 24;
         };
+      };
+    };
+
+    # Postfix in front, so DMARC reports and alerts take the real path
+    services.postfix = {
+      enable = true;
+      settings.main = {
+        inet_interfaces = "loopback-only";
+        mynetworks = [ "127.0.0.0/8" "[::1]/128" ];
+        virtual_transport = "lmtp:inet:127.0.0.1:24";
       };
     };
   };
@@ -253,9 +306,9 @@ pkgs.testers.runNixOSTest {
         machine.fail("ss -xlpn | grep -i -e couchmail -e node")
         machine.fail("test -e /run/couchmail")
         machine.fail("test -e /run/couchmail-secrets")
-        listening = machine.succeed("ss -ltnH 'sport >= :40571 and sport <= :40576'").split()
+        listening = machine.succeed("ss -ltnH 'sport >= :40571 and sport <= :40577'").split()
         local = {f for f in listening if ":4057" in f and not f.endswith(":*")}
-        assert local == {f"127.0.0.1:{p}" for p in range(40571, 40577)}, listening
+        assert local == {f"127.0.0.1:{p}" for p in range(40571, 40578)}, listening
 
     with subtest("sieve lookups require dovecot's secret"):
         def resp(*cmds):
@@ -347,5 +400,76 @@ pkgs.testers.runNixOSTest {
         assert api(alice, "POST", "/password", {"new_password": "alicepass2"})[0] == 200
         assert api(alice, "GET", "/me")[0] == 401
         assert imap_login("alice@${domain}", "alicepass2") == "OK"
+
+    def send_dmarc(*args):
+        machine.succeed("${pkgs.python3}/bin/python3 ${sendDmarc} " + " ".join(shlex.quote(a) for a in args))
+
+    def journal_has(text):
+        machine.wait_until_succeeds(f"journalctl -u couchmail | grep -F {shlex.quote(text)}", timeout=60)
+
+    with subtest("DMARC report address is the bridge's, even past a catch-all"):
+        root = login("root@${domain}", "rootpass1")
+        assert api(root, "POST", "/admin/aliases", {"address": "@${domain}", "target": "alice@${domain}"})[0] == 200
+        assert postfix_get(40573, "@${domain}") == "200 alice@${domain}"
+        assert postfix_get(40572, "dmarc@${domain}") == "200 dmarc@${domain}"
+        assert postfix_get(40573, "dmarc@${domain}") == "200 dmarc@${domain}"
+        machine.succeed("postconf -h transport_maps | grep -F 'dmarc@${domain}=lmtp:inet:127.0.0.1:40577'")
+        machine.wait_for_unit("postfix.service")
+        machine.wait_for_open_port(25)
+
+    with subtest("reports arrive through postfix and are stored once"):
+        send_dmarc("r-spoof", "203.0.113.7", "fail", "fail")
+        journal_has("DMARC: stored google.com report r-spoof for ${domain} (1 sources, 4 messages)")
+        send_dmarc("r-spoof", "203.0.113.7", "fail", "fail")
+        journal_has("DMARC: google.com report r-spoof for ${domain} is a duplicate")
+        send_dmarc("r-other", "203.0.113.7", "fail", "fail", "elsewhere.test")
+        journal_has("DMARC: ignored google.com report r-other for elsewhere.test: not a hosted domain")
+        send_dmarc("--junk")
+        journal_has("DMARC: ignored message: no report found")
+        # Junk is accepted and dropped, never bounced to its (forged) sender
+        machine.wait_until_succeeds("postqueue -j | wc -l | grep -x 0", timeout=60)
+        machine.fail("journalctl -u postfix | grep -E 'status=(bounced|deferred).*dmarc@'")
+
+    with subtest("our own mail failing DKIM raises an alert mail"):
+        send_dmarc("r-ok", "192.0.2.10", "pass", "pass")
+        journal_has("DMARC: stored google.com report r-ok")
+        machine.fail("journalctl -u couchmail | grep 'DMARC: ALERT'")
+        send_dmarc("r-fail", "2001:db8::25", "fail", "fail")
+        journal_has("DMARC: ALERT google.com report r-fail: 1 authorized source(s) failed DKIM for ${domain}, DMARC failed")
+        journal_has("DMARC: alert sent to alice@${domain}")
+        machine.wait_until_succeeds(f"grep -l 'DMARC FAILURE: ${domain}' {MAILDIR}/new/*", timeout=60)
+        machine.succeed(f"grep -l '2001:db8::25: 4 message(s), DMARC FAILED' {MAILDIR}/new/*")
+
+    with subtest("DMARC API classifies sources for admins only"):
+        root = login("root@${domain}", "rootpass1")
+        status, body = api(root, "GET", "/admin/dmarc?days=36500")
+        assert status == 200, body
+        [d] = body["domains"]
+        assert d["domain"] == "${domain}" and d["policy"]["p"] == "quarantine", d
+        assert d["totals"] == {"ok": 4, "dkim-broken": 0, "failing": 4, "spoofed": 4, "other-pass": 0}, d
+        assert d["readiness"] == 0.5, d
+        assert {s["ip"]: s["class"] for s in d["sources"]} == {
+            "192.0.2.10": "ok", "2001:db8::25": "failing", "203.0.113.7": "spoofed"}, d
+        status, body = api(root, "GET", "/admin/dmarc/reports")
+        assert sorted(r["report_id"] for r in body["reports"]) == ["r-fail", "r-ok", "r-spoof"], body
+        rid = next(r["id"] for r in body["reports"] if r["report_id"] == "r-fail")
+        status, body = api(root, "GET", f"/admin/dmarc/reports/{rid}")
+        assert status == 200 and body["report"]["records"][0]["class"] == "failing", body
+        assert api(root, "GET", "/admin/dmarc/reports/999")[0] == 404
+
+        alice = login("alice@${domain}", "alicepass2")
+        assert api(alice, "GET", "/admin/dmarc")[0] == 403
+        assert api(alice, "GET", f"/admin/dmarc/reports/{rid}")[0] == 403
+
+    with subtest("couchmail-ctl imports saved reports"):
+        out = machine.succeed(
+            "printf '%s' '<feedback><report_metadata><org_name>example.net</org_name><report_id>ctl-1</report_id>"
+            "<date_range><begin>1797638400</begin><end>1797724799</end></date_range></report_metadata>"
+            "<policy_published><domain>${domain}</domain><p>none</p></policy_published>"
+            "<record><row><source_ip>192.0.2.10</source_ip><count>1</count><policy_evaluated>"
+            "<disposition>none</disposition><dkim>pass</dkim><spf>pass</spf></policy_evaluated></row>"
+            "<identifiers><header_from>${domain}</header_from></identifiers></record></feedback>' "
+            "| gzip | runuser -u couchmail -- couchmail-ctl import-dmarc -")
+        assert "stored 1 new report(s)" in out, out
   '';
 }

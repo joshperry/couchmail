@@ -9,7 +9,7 @@
 const { DatabaseSync } = require('node:sqlite')
 const crypto = require('crypto')
 
-const SCHEMA_VERSION = 1
+const SCHEMA_VERSION = 2
 
 const SCHEMA = `
   CREATE TABLE meta (
@@ -72,6 +72,51 @@ const SCHEMA = `
   ) STRICT;
 `
 
+// Upgrades from the previous version, each run in its own transaction
+const MIGRATIONS = {
+  // DMARC aggregate reports. A report's domain isn't a foreign key: reports
+  // stay readable after a domain is removed, until retention prunes them.
+  2: `
+    CREATE TABLE dmarc_reports (
+      id INTEGER PRIMARY KEY,
+      org_name TEXT NOT NULL,
+      org_email TEXT NOT NULL DEFAULT '',
+      report_id TEXT NOT NULL,
+      domain TEXT NOT NULL,
+      date_begin INTEGER NOT NULL,
+      date_end INTEGER NOT NULL,
+      -- policy_published, as JSON
+      policy TEXT NOT NULL,
+      received_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ')),
+      -- The report as received, gzipped, so it can be parsed again later
+      xml BLOB NOT NULL,
+      UNIQUE (org_name, report_id)
+    ) STRICT;
+    CREATE INDEX dmarc_reports_domain_end ON dmarc_reports (domain, date_end);
+
+    CREATE TABLE dmarc_records (
+      report INTEGER NOT NULL REFERENCES dmarc_reports (id) ON DELETE CASCADE,
+      source_ip TEXT NOT NULL,
+      count INTEGER NOT NULL,
+      disposition TEXT NOT NULL,
+      dkim TEXT NOT NULL,
+      spf TEXT NOT NULL,
+      header_from TEXT NOT NULL,
+      envelope_from TEXT NOT NULL,
+      -- auth_results and policy override reasons, as JSON
+      auth TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX dmarc_records_report ON dmarc_records (report);
+
+    -- Reverse DNS of report source IPs, looked up once ('' if none)
+    CREATE TABLE dmarc_ptr (
+      ip TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      looked_up_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ'))
+    ) STRICT;
+  `,
+}
+
 class Conflict extends Error {}
 class NotFound extends Error {}
 class Invalid extends Error {}
@@ -87,16 +132,26 @@ function open(path) {
   db.exec('PRAGMA foreign_keys = ON')
   db.exec('PRAGMA busy_timeout = 5000')
 
-  const version = db.prepare('PRAGMA user_version').get().user_version
+  let version = db.prepare('PRAGMA user_version').get().user_version
+  if (version > SCHEMA_VERSION) {
+    throw new Error(`database schema ${version} is newer than this bridge (${SCHEMA_VERSION})`)
+  }
   if (version === 0) {
+    // SCHEMA is version 1; the migrations bring it up to date
     transaction(db, () => {
       db.exec(SCHEMA)
       db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)')
         .run('session_key', crypto.randomBytes(32).toString('hex'))
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+      db.exec('PRAGMA user_version = 1')
     })
-  } else if (version > SCHEMA_VERSION) {
-    throw new Error(`database schema ${version} is newer than this bridge (${SCHEMA_VERSION})`)
+    version = 1
+  }
+  for (; version < SCHEMA_VERSION; version++) {
+    const next = version + 1
+    transaction(db, () => {
+      db.exec(MIGRATIONS[next])
+      db.exec(`PRAGMA user_version = ${next}`)
+    })
   }
   return new Store(db)
 }
@@ -403,6 +458,100 @@ class Store {
         mapConstraint(err, { foreign: 'No such user' })
       }
       return 1
+    })
+  }
+
+  // ── DMARC reports ──────────────────────────────────────────
+  // Stores a parsed report and its records; null if it was already stored
+  addDmarcReport(report, xmlGz) {
+    return this.transaction(() => {
+      const r = this.stmt(`INSERT INTO dmarc_reports
+                             (org_name, org_email, report_id, domain, date_begin, date_end, policy, xml)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+        .run(report.orgName, report.orgEmail, report.reportId, norm(report.domain),
+             report.begin, report.end, JSON.stringify(report.policy), xmlGz)
+      if (r.changes === 0) return null
+      const id = Number(r.lastInsertRowid)
+      const ins = this.stmt(`INSERT INTO dmarc_records
+                               (report, source_ip, count, disposition, dkim, spf, header_from, envelope_from, auth)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      for (const rec of report.records) {
+        ins.run(id, rec.sourceIp, rec.count, rec.disposition, rec.dkim, rec.spf,
+                rec.headerFrom, rec.envelopeFrom, JSON.stringify(rec.auth))
+      }
+      return id
+    })
+  }
+
+  // Messages per (domain, source, results) in reports ending at or after
+  // `since` (epoch seconds), for the given domains (null = all)
+  dmarcSources(domains, since) {
+    const sql = `SELECT r.domain, rec.source_ip, rec.disposition, rec.dkim, rec.spf,
+                        sum(rec.count) AS messages, count(DISTINCT r.org_name) AS reporters,
+                        coalesce(p.name, '') AS ptr
+                 FROM dmarc_records rec
+                 JOIN dmarc_reports r ON r.id = rec.report
+                 LEFT JOIN dmarc_ptr p ON p.ip = rec.source_ip
+                 WHERE r.date_end >= ?`
+    const group = ' GROUP BY r.domain, rec.source_ip, rec.disposition, rec.dkim, rec.spf ORDER BY r.domain, messages DESC'
+    const rows = domains
+      ? this.stmt(sql + ' AND r.domain IN (SELECT value FROM json_each(?))' + group).all(since, JSON.stringify(domains))
+      : this.stmt(sql + group).all(since)
+    return rows.map(r => ({ ...r }))
+  }
+
+  // The newest published policy seen for each domain
+  dmarcPolicies(domains) {
+    const sql = `SELECT domain, policy, max(date_end) AS seen FROM dmarc_reports`
+    const rows = domains
+      ? this.stmt(sql + ' WHERE domain IN (SELECT value FROM json_each(?)) GROUP BY domain').all(JSON.stringify(domains))
+      : this.stmt(sql + ' GROUP BY domain').all()
+    return Object.fromEntries(rows.map(r => [r.domain, JSON.parse(r.policy)]))
+  }
+
+  listDmarcReports(domains, limit = 100) {
+    const sql = `SELECT r.id, r.org_name, r.org_email, r.report_id, r.domain, r.date_begin, r.date_end,
+                        r.received_at, count(rec.report) AS sources, coalesce(sum(rec.count), 0) AS messages
+                 FROM dmarc_reports r LEFT JOIN dmarc_records rec ON rec.report = r.id`
+    const tail = ' GROUP BY r.id ORDER BY r.date_end DESC, r.id DESC LIMIT ?'
+    const rows = domains
+      ? this.stmt(sql + ' WHERE r.domain IN (SELECT value FROM json_each(?))' + tail).all(JSON.stringify(domains), limit)
+      : this.stmt(sql + tail).all(limit)
+    return rows.map(r => ({ ...r }))
+  }
+
+  getDmarcReport(id) {
+    const r = this.stmt(`SELECT id, org_name, org_email, report_id, domain, date_begin, date_end, policy, received_at
+                         FROM dmarc_reports WHERE id = ?`).get(id)
+    if (!r) return null
+    const records = this.stmt(`SELECT rec.source_ip, rec.count, rec.disposition, rec.dkim, rec.spf,
+                                      rec.header_from, rec.envelope_from, rec.auth, coalesce(p.name, '') AS ptr
+                               FROM dmarc_records rec LEFT JOIN dmarc_ptr p ON p.ip = rec.source_ip
+                               WHERE rec.report = ? ORDER BY rec.count DESC`).all(id)
+    return {
+      ...r,
+      policy: JSON.parse(r.policy),
+      records: records.map(x => ({ ...x, auth: JSON.parse(x.auth) })),
+    }
+  }
+
+  dmarcPtr(ip) {
+    const row = this.stmt('SELECT name FROM dmarc_ptr WHERE ip = ?').get(ip)
+    return row ? row.name : null
+  }
+
+  setDmarcPtr(ip, name) {
+    this.stmt(`INSERT INTO dmarc_ptr (ip, name) VALUES (?, ?)
+               ON CONFLICT (ip) DO UPDATE SET name = excluded.name, looked_up_at = excluded.looked_up_at`)
+      .run(ip, name)
+  }
+
+  // Drop reports that ended before `before` (epoch seconds)
+  pruneDmarc(before) {
+    return this.transaction(() => {
+      const n = this.stmt('DELETE FROM dmarc_reports WHERE date_end < ?').run(before).changes
+      this.stmt('DELETE FROM dmarc_ptr WHERE ip NOT IN (SELECT source_ip FROM dmarc_records)').run()
+      return n
     })
   }
 
