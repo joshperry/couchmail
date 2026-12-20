@@ -200,6 +200,11 @@ test('ingest stores once, skips other domains, and alerts on our own failures', 
   const rows = db.dmarcSources(['example.com'], 0)
   assert.equal(rows.reduce((n, r) => n + r.messages, 0), 10)
 
+  // Reports already past retention are skipped, so later copies stay duplicates
+  const old = reportXml({ id: 'old' }).replace(/1797638400/, '1000').replace(/1797724799/, '2000')
+  assert.equal((await ing.ingest(Buffer.from(old))).length, 0)
+  assert.ok(logs.some(l => /old for example.com: ended before the 400-day retention window/.test(l)))
+
   assert.equal(db.pruneDmarc(Number.MAX_SAFE_INTEGER), 2)
   assert.deepEqual(db.listDmarcReports(null), [])
 })

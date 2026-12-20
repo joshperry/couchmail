@@ -415,10 +415,16 @@ function createIngester(store, { authorizedSources = [], alertTo = null, alertFr
       return []
     }
     const added = []
+    const cutoff = Math.floor(Date.now() / 1000) - retentionDays * 86400
     for (const { report, xml } of reports) {
       const desc = `${report.orgName} report ${report.reportId} for ${report.domain}`
       if (!store.hasDomain(report.domain)) {
         log(`DMARC: ignored ${desc}: not a hosted domain`)
+        continue
+      }
+      // Storing it would only see it pruned again (and a later copy look new)
+      if (report.end < cutoff) {
+        log(`DMARC: ignored ${desc}: ended before the ${retentionDays}-day retention window`)
         continue
       }
       const id = store.addDmarcReport(report, zlib.gzipSync(xml))
@@ -430,7 +436,7 @@ function createIngester(store, { authorizedSources = [], alertTo = null, alertFr
       log(`DMARC: stored ${desc} (${report.records.length} sources, ${messages} messages)`)
       added.push({ id, report })
     }
-    if (added.length) store.pruneDmarc(Math.floor(Date.now() / 1000) - retentionDays * 86400)
+    if (added.length) store.pruneDmarc(cutoff)
     for (const { report } of added) await afterStore(report)
     return added
   }
