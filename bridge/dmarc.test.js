@@ -152,6 +152,22 @@ test('classifies against authorized sources', () => {
   assert.equal(c('203.0.113.7', 'pass', 'fail'), 'other-pass')
 })
 
+test('parses published DMARC records and caches lookups', async () => {
+  assert.deepEqual(dmarc.parseDmarcRecord('v=DMARC1; p=quarantine; sp=reject; rua=mailto:dmarc@example.com'),
+    { p: 'quarantine', sp: 'reject', np: null, pct: null })
+  assert.deepEqual(dmarc.parseDmarcRecord('v=DMARC1;p=reject;pct=50'), { p: 'reject', sp: null, np: null, pct: '50' })
+  assert.equal(dmarc.parseDmarcRecord('v=spf1 mx ~all'), null)
+
+  let calls = 0
+  const ing = dmarc.createIngester(memoryStore(), {
+    policyLookup: async d => (calls++, d === 'example.com' ? { p: 'quarantine' } : null),
+  })
+  assert.deepEqual(await ing.publishedPolicy('example.com'), { p: 'quarantine' })
+  assert.deepEqual(await ing.publishedPolicy('example.com'), { p: 'quarantine' })
+  assert.equal(await ing.publishedPolicy('other.test'), null)
+  assert.equal(calls, 2)
+})
+
 test('migrates a version 1 database', () => {
   const { DatabaseSync } = require('node:sqlite')
   const path = require('path').join(require('os').tmpdir(), `couchmail-test-${process.pid}.db`)

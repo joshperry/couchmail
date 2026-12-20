@@ -62,6 +62,7 @@
   const policyText = p => p
     ? [`p=${p.p || '?'}`, p.sp && `sp=${p.sp}`, p.pct && p.pct !== '100' && `pct=${p.pct}`].filter(Boolean).join('; ')
     : 'unknown';
+  const samePolicy = (a, b) => policyText(a) === policyText(b);
   const dispositions = d => Object.entries(d).map(([k, v]) => `${k} ${v}`).join(', ');
 </script>
 
@@ -102,7 +103,14 @@
     <div class="card">
       <h2>{d.domain}</h2>
       <p class="meta">
-        Published policy: <code>{policyText(d.policy)}</code> ·
+        {#if d.policy}
+          Published policy: <code>{policyText(d.policy)}</code>
+          {#if d.reportedPolicy && !samePolicy(d.policy, d.reportedPolicy)}
+            (reports so far saw <code>{policyText(d.reportedPolicy)}</code>)
+          {/if}
+        {:else}
+          Policy in latest report: <code>{policyText(d.reportedPolicy)}</code>
+        {/if} ·
         {d.messages} messages reported ·
         Own mail passing with DKIM:
         <strong class:bad={d.readiness !== null && d.readiness < 1}>
@@ -114,7 +122,7 @@
           <span class="chip {c}" title={CLASS_INFO[c].hint}>{CLASS_INFO[c].label}: {d.totals[c]}</span>
         {/each}
       </div>
-      <table>
+      <div class="scroll"><table>
         <thead>
           <tr>
             <th>Source</th>
@@ -142,7 +150,7 @@
             </tr>
           {/each}
         </tbody>
-      </table>
+      </table></div>
     </div>
   {/each}
 
@@ -151,7 +159,7 @@
     {#if reports.length === 0}
       <p>No reports received yet.</p>
     {:else}
-      <table>
+      <div class="scroll"><table>
         <thead>
           <tr>
             <th>Reporter</th>
@@ -181,7 +189,7 @@
                     <p class="meta">Report <code>{detail.report_id}</code>
                       {#if detail.org_email}from {detail.org_email}{/if} ·
                       policy <code>{policyText(detail.policy)}</code></p>
-                    <table>
+                    <div class="scroll"><table>
                       <thead>
                         <tr><th>Source</th><th>Class</th><th class="num">Count</th><th>Disposition</th>
                           <th>DKIM</th><th>SPF</th><th>Header from</th></tr>
@@ -205,27 +213,32 @@
                           </tr>
                         {/each}
                       </tbody>
-                    </table>
+                    </table></div>
                   {/if}
                 </td>
               </tr>
             {/if}
           {/each}
         </tbody>
-      </table>
+      </table></div>
     {/if}
   </div>
 {/if}
 
 <style>
+  /* Long IPv6 sources can still outgrow the card; scroll rather than overflow it */
+  .scroll {
+    overflow-x: auto;
+    margin-top: 0.75rem;
+  }
   table {
     width: 100%;
     border-collapse: collapse;
-    margin-top: 0.75rem;
+    font-size: 0.9rem;
   }
   th, td {
     text-align: left;
-    padding: 0.4rem 0.5rem;
+    padding: 0.35rem 0.4rem;
     border-bottom: 1px solid var(--border);
     vertical-align: top;
   }
@@ -255,9 +268,12 @@
     color: #b45309;
     margin-bottom: 1rem;
   }
+  td code {
+    font-size: 0.85rem;
+  }
   .ptr {
     color: var(--muted);
-    font-size: 0.85rem;
+    font-size: 0.8rem;
   }
   .totals {
     display: flex;

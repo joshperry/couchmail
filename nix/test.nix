@@ -445,7 +445,8 @@ pkgs.testers.runNixOSTest {
         status, body = api(root, "GET", "/admin/dmarc?days=36500")
         assert status == 200, body
         [d] = body["domains"]
-        assert d["domain"] == "${domain}" and d["policy"]["p"] == "quarantine", d
+        assert d["domain"] == "${domain}" and d["reportedPolicy"]["p"] == "quarantine", d
+        assert d["policy"] is None, d  # no DNS in the VM
         assert d["totals"] == {"ok": 4, "dkim-broken": 0, "failing": 4, "spoofed": 4, "other-pass": 0}, d
         assert d["readiness"] == 0.5, d
         assert {s["ip"]: s["class"] for s in d["sources"]} == {

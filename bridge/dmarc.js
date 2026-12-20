@@ -346,6 +346,29 @@ async function reverse(ip) {
   }
 }
 
+// ── Published policy ─────────────────────────────────────────
+// The policy in reports is what the reporter saw when it generated them, so
+// it lags a DNS change by a day or more; the page shows the live record.
+function parseDmarcRecord(txt) {
+  if (!/^v\s*=\s*DMARC1\s*(;|$)/i.test(txt)) return null
+  const tags = {}
+  for (const part of txt.split(';')) {
+    const m = part.match(/^\s*([a-z]+)\s*=\s*(.*?)\s*$/i)
+    if (m) tags[m[1].toLowerCase()] = m[2]
+  }
+  return { p: tags.p || null, sp: tags.sp || null, np: tags.np || null, pct: tags.pct || null }
+}
+
+async function lookupPolicy(domain) {
+  try {
+    const records = (await resolver.resolveTxt(`_dmarc.${domain}`)).map(chunks => chunks.join(''))
+    const found = records.map(parseDmarcRecord).filter(Boolean)
+    return found.length === 1 ? found[0] : null
+  } catch {
+    return null
+  }
+}
+
 // ── Alerts ───────────────────────────────────────────────────
 // Sent over SMTP to the local postfix (port 25 from loopback is in
 // mynetworks), so they're signed and filtered like any local mail.
@@ -403,8 +426,19 @@ function alertText(report, problems) {
 // ── Ingestion ────────────────────────────────────────────────
 
 function createIngester(store, { authorizedSources = [], alertTo = null, alertFrom = null,
-                                 retentionDays = 400, send = smtpSend, log = console.log } = {}) {
+                                 retentionDays = 400, send = smtpSend, log = console.log,
+                                 policyLookup = lookupPolicy } = {}) {
   const isAuthorized = authorizedList(authorizedSources)
+
+  // Live _dmarc record per domain, cached for five minutes
+  const policyCache = new Map()
+  async function publishedPolicy(domain) {
+    const hit = policyCache.get(domain)
+    if (hit && hit.until > Date.now()) return hit.policy
+    const policy = await policyLookup(domain)
+    policyCache.set(domain, { policy, until: Date.now() + 5 * 60 * 1000 })
+    return policy
+  }
 
   // Store every report in a message. Returns the reports added; throws only
   // when the database fails (LMTP answers that with a temporary error).
@@ -466,7 +500,7 @@ function createIngester(store, { authorizedSources = [], alertTo = null, alertFr
     await Promise.all(ips.map(async ip => store.setDmarcPtr(ip, await reverse(ip))))
   }
 
-  return { ingest, isAuthorized, authorizedSources }
+  return { ingest, isAuthorized, authorizedSources, publishedPolicy }
 }
 
 // ── LMTP ─────────────────────────────────────────────────────
@@ -595,6 +629,6 @@ function configFromEnv(env) {
 
 module.exports = {
   NotAReport, CLASSES, MAX_MESSAGE, configFromEnv,
-  parseReport, extractReports, unpack, classify, authorizedList,
+  parseReport, extractReports, unpack, classify, authorizedList, parseDmarcRecord,
   createIngester, lmtpHandler, smtpSend,
 }

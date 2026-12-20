@@ -313,7 +313,7 @@ function createApi(store, { dmarc = null } = {}) {
     if (!dmarc) throw new NotFound('DMARC reporting is not enabled')
   }
 
-  route('GET', '/admin/dmarc', ({ user, url }) => {
+  route('GET', '/admin/dmarc', async ({ user, url }) => {
     requireDmarc(user)
     const days = Math.min(Math.max(parseInt(url.searchParams.get('days') || '30', 10) || 30, 1), 3650)
     const since = Math.floor(Date.now() / 1000) - days * 86400
@@ -322,7 +322,7 @@ function createApi(store, { dmarc = null } = {}) {
     const domain = name => {
       if (!byDomain.has(name)) {
         byDomain.set(name, {
-          domain: name, policy: policies[name] || null, messages: 0,
+          domain: name, reportedPolicy: policies[name] || null, messages: 0,
           totals: Object.fromEntries(CLASSES.map(c => [c, 0])), sources: new Map(),
         })
       }
@@ -346,10 +346,12 @@ function createApi(store, { dmarc = null } = {}) {
       src.reporters = Math.max(src.reporters, row.reporters)
       d.sources.set(key, src)
     }
-    const domains = [...byDomain.values()].map(d => {
+    const published = await Promise.all([...byDomain.keys()].map(name => dmarc.publishedPolicy(name)))
+    const domains = [...byDomain.values()].map((d, i) => {
       const own = d.totals.ok + d.totals['dkim-broken'] + d.totals.failing
       return {
         ...d,
+        policy: published[i],
         // Share of mail from authorized hosts that passed DMARC with DKIM
         readiness: own ? d.totals.ok / own : null,
         sources: [...d.sources.values()].sort((a, b) => b.messages - a.messages),
